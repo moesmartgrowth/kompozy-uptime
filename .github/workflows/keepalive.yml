@@ -1,0 +1,23 @@
+name: keepalive
+
+# GitHub turns off scheduled workflows in a public repository after 60 days with
+# no activity. An empty commit on the 1st of each month keeps uptime.yml running.
+
+on:
+  schedule:
+    - cron: '17 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name github-actions
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git commit --allow-empty -m "keepalive $(date -u +%F)"
+          git push

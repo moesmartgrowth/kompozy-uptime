@@ -1,0 +1,81 @@
+name: uptime
+
+# External uptime monitor for Kompozy (departments plan 12.1 "Itself", decision 10).
+# Every 5 minutes it checks two things from outside the stack:
+#   1. https://kompozy.io/api/dept/watchdog-health answers 200 {"ok":true}. That
+#      endpoint answers 503 when the Watchdog (Trigger.dev) or the VPS checker
+#      has been silent for 15 minutes, and fails outright if Vercel or the
+#      database is down.
+#   2. The VPS answers on TCP port 22 (secret VPS_HOST).
+# A failure is re-checked twice, 5 minutes apart. If it lasts, one issue labelled
+# "outage" is opened (GitHub notifies the repository owner once). The issue is
+# closed when everything is healthy again. No further notifications while it is open.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check
+        id: check
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          HEALTH_URL: https://kompozy.io/api/dept/watchdog-health
+        run: |
+          probe() {
+            local out code body
+            out=$(curl -s -m 20 -w '\n%{http_code}' "$HEALTH_URL" || true)
+            code=$(printf '%s' "$out" | tail -n1)
+            body=$(printf '%s' "$out" | head -n -1 | head -c 300)
+            if [ "$code" != "200" ] || ! printf '%s' "$body" | grep -q '"ok":true'; then
+              echo "health endpoint: HTTP ${code:-none} ${body}"; return 1
+            fi
+            if ! timeout 10 bash -c "</dev/tcp/${VPS_HOST}/22" 2>/dev/null; then
+              echo "VPS: no answer on TCP 22"; return 1
+            fi
+            return 0
+          }
+          reason=""
+          for attempt in 1 2 3; do
+            if r=$(probe); then echo "healthy=true" >> "$GITHUB_OUTPUT"; echo "healthy"; exit 0; fi
+            reason="$r"; echo "attempt $attempt: $r"
+            [ "$attempt" -lt 3 ] && sleep 300
+          done
+          echo "healthy=false" >> "$GITHUB_OUTPUT"
+          { echo "reason<<EOF"; echo "$reason"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - name: Open or close the outage issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEALTHY: ${{ steps.check.outputs.healthy }}
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          open=$(gh issue list --label outage --state open --json number --jq '.[0].number // empty')
+          if [ "$HEALTHY" = "true" ]; then
+            if [ -n "$open" ]; then gh issue close "$open" --comment "Recovered at $(date -u +%FT%TZ)."; fi
+            exit 0
+          fi
+          if [ -z "$open" ]; then
+            gh label create outage --color B60205 --force >/dev/null 2>&1 || true
+            gh issue create --label outage \
+              --title "Kompozy down: ${REASON}" \
+              --body "Failed for about 10 minutes (3 checks, 5 minutes apart) at $(date -u +%FT%TZ).
+
+          ${REASON}
+
+          Check https://kompozy.io/api/dept/watchdog-health, the Trigger.dev dept-watchdog runs and the VPS. This issue closes itself on recovery."
+          fi
+          exit 1
