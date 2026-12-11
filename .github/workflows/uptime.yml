@@ -1,15 +1,17 @@
 name: uptime
 
 # External uptime monitor for Kompozy (departments plan 12.1 "Itself", decision 10).
-# Every 5 minutes it checks two things from outside the stack:
-#   1. https://kompozy.io/api/dept/watchdog-health answers 200 {"ok":true}. That
-#      endpoint answers 503 when the Watchdog (Trigger.dev) or the VPS checker
-#      has been silent for 15 minutes, and fails outright if Vercel or the
-#      database is down.
-#   2. The VPS answers on TCP port 22 (secret VPS_HOST).
+# Every 5 minutes it checks, from outside the stack, that
+# https://kompozy.io/api/dept/watchdog-health answers 200 {"ok":true}. That
+# endpoint answers 503 when the Watchdog (Trigger.dev) or the VPS checker has
+# been silent for 15 minutes, so it also covers the VPS being down, and it fails
+# outright if Vercel or the database is down.
+# (A raw TCP 22 probe of the VPS was removed 2026-12-11: runner traffic to port 22
+# was dropped before it reached the VPS for ~10 minutes at a time while the VPS
+# was up, which raised 24 false outages.)
 # A failure is re-checked twice, 5 minutes apart. If it lasts, one issue labelled
-# "outage" is opened (GitHub notifies the repository owner once). The issue is
-# closed when everything is healthy again. No further notifications while it is open.
+# "outage" is opened and that one run fails (GitHub notifies the owner). Later runs
+# stay green while the issue is open, and it closes itself on recovery.
 
 on:
   schedule:
@@ -31,7 +33,6 @@ jobs:
       - name: Check
         id: check
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
           HEALTH_URL: https://kompozy.io/api/dept/watchdog-health
         run: |
           probe() {
@@ -41,9 +42,6 @@ jobs:
             body=$(printf '%s' "$out" | head -n -1 | head -c 300)
             if [ "$code" != "200" ] || ! printf '%s' "$body" | grep -q '"ok":true'; then
               echo "health endpoint: HTTP ${code:-none} ${body}"; return 1
-            fi
-            if ! timeout 10 bash -c "</dev/tcp/${VPS_HOST}/22" 2>/dev/null; then
-              echo "VPS: no answer on TCP 22"; return 1
             fi
             return 0
           }
@@ -77,5 +75,6 @@ jobs:
           ${REASON}
 
           Check https://kompozy.io/api/dept/watchdog-health, the Trigger.dev dept-watchdog runs and the VPS. This issue closes itself on recovery."
+            exit 1
           fi
-          exit 1
+          echo "Outage issue #$open already open; not notifying again."
